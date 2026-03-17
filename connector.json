@@ -1,0 +1,17 @@
+{
+  "name": "postgres-connector",
+  "config": {
+    "connector.class": "io.debezium.connector.postgresql.PostgresConnector",
+    "database.hostname": "legacy_db",
+    "database.port": "5432",
+    "database.user": "postgres",
+    "database.password": "postgres",
+    "database.dbname": "postgres",
+    "database.server.name": "legacy",
+    "table.include.list": "public.orders",
+    "plugin.name": "pgoutput",
+    "slot.name": "cdc_slot",
+    "publication.name": "cdc_publication",
+    "topic.prefix": "cdc"
+  }
+}

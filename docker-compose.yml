@@ -1,0 +1,146 @@
+version: "3.9"
+
+services:
+
+  # Legacy PostgreSQL DB (with logical replication and 5000 orders)
+  legacy_db:
+    image: postgres:14
+    container_name: legacy_db
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: postgres
+    volumes:
+      - ./db_init/init.sql:/docker-entrypoint-initdb.d/init.sql
+    command: postgres -c wal_level=logical
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      retries: 5
+
+  # Micro PostgreSQL DB (empty initially)
+  micro_db:
+    image: postgres:14
+    container_name: micro_db
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+      POSTGRES_DB: postgres
+    volumes:
+      - ./db_init/micro_init.sql:/docker-entrypoint-initdb.d/init.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres"]
+      interval: 10s
+      retries: 5
+
+  # Kafka broker in KRaft mode
+  kafka:
+    image: apache/kafka:3.7.0
+    container_name: kafka
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_LOG_DIRS: /tmp/kraft-combined-logs
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z localhost 9092 || exit 1"]
+      interval: 10s
+      retries: 10
+
+  # Debezium Connect (auto connector registration)
+  debezium:
+    image: debezium/connect:2.5
+    container_name: debezium
+    ports:
+      - "8084:8083"
+    environment:
+      BOOTSTRAP_SERVERS: kafka:9092
+      GROUP_ID: 1
+      CONFIG_STORAGE_TOPIC: connect_configs
+      OFFSET_STORAGE_TOPIC: connect_offsets
+      STATUS_STORAGE_TOPIC: connect_status
+      CONFIG_STORAGE_REPLICATION_FACTOR: 1
+      OFFSET_STORAGE_REPLICATION_FACTOR: 1
+      STATUS_STORAGE_REPLICATION_FACTOR: 1
+      # Optional: CONNECT_REST_ADVERTISED_HOST_NAME: debezium
+    depends_on:
+      kafka:
+        condition: service_healthy
+      legacy_db:
+        condition: service_healthy
+    volumes:
+      - ./debezium-init:/docker-entrypoint-initdb.d
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:8083/ || exit 1"]
+      interval: 10s
+      retries: 5
+
+  # Legacy Service (writes to legacy_db)
+  legacy_service:
+    build: ./legacy_service
+    container_name: legacy_service
+    ports:
+      - "8081:8081"
+    depends_on:
+      legacy_db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:8081/legacy/orders || exit 1"]
+      interval: 10s
+      retries: 5
+
+  # Micro Service (writes to micro_db)
+  micro_service:
+    build: ./micro_service
+    container_name: micro_service
+    ports:
+      - "8082:8082"
+    depends_on:
+      micro_db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:8082/micro/orders || exit 1"]
+      interval: 10s
+      retries: 5
+
+  # Gateway Service (routes requests to legacy/micro)
+  gateway:
+    build: ./gateway
+    container_name: gateway
+    ports:
+      - "8080:8080"
+    volumes:
+      - ./output:/output
+    depends_on:
+      - legacy_service
+      - micro_service
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:8080/orders || exit 1"]
+      interval: 10s
+      retries: 5
+
+  # CDC Consumer Service (reads from Kafka / Debezium)
+  cdc_consumer:
+    build: ./cdc_consumer
+    container_name: cdc_consumer
+    ports:
+      - "8083:8083"
+    volumes:
+      - ./output:/app/output
+    depends_on:
+      kafka:
+        condition: service_healthy
+      debezium:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:8083/cdc/status || exit 1"]
+      interval: 10s
+      retries: 5
